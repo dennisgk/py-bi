@@ -154,9 +154,8 @@ def create_widget():
     return MRI3DViewer()
 
 
-def update_widget(widget: MRI3DViewer, props: dict, data: dict, width: int, height: int) -> None:
-    widget.resize(max(width, 1), max(height, 1))
-
+def compute_widget_data(props: dict, data: dict, report_progress) -> dict:
+    report_progress(60)
     x_values = data.get("x_binding") or []
     y_values = data.get("y_binding") or []
     z_values = data.get("z_binding") or []
@@ -165,20 +164,19 @@ def update_widget(widget: MRI3DViewer, props: dict, data: dict, width: int, heig
 
     same_length = len(x_values) == len(y_values) == len(z_values) == len(value_values)
     if not same_length or not x_values:
-        _set_points(widget, [])
-        widget._set_status("Bind X, Y, Z, and Value columns with matching row counts.")
-        return
+        report_progress(100)
+        return {"error": "Bind X, Y, Z, and Value columns with matching row counts."}
 
     if group_values and len(group_values) != len(x_values):
-        _set_points(widget, [])
-        widget._set_status("Group column must match the row count of X, Y, Z, and Value.")
-        return
+        report_progress(100)
+        return {"error": "Group column must match the row count of X, Y, Z, and Value."}
 
     group_value = str(props.get("group_value", "")).strip()
     threshold = float(props.get("threshold", 0.0))
     max_points = max(1, int(props.get("max_points", 6000)))
 
     rows: list[tuple[float, float, float, float, str]] = []
+    total = max(len(x_values), 1)
     for index, (x, y, z, value) in enumerate(zip(x_values, y_values, z_values, value_values)):
         label = str(group_values[index]) if group_values else ""
         if group_value and label and label != group_value:
@@ -193,28 +191,52 @@ def update_widget(widget: MRI3DViewer, props: dict, data: dict, width: int, heig
         if value_f < threshold:
             continue
         rows.append((x_f, y_f, z_f, value_f, label))
+        if index % max(total // 10, 1) == 0:
+            report_progress(60 + int(((index + 1) / total) * 30))
 
     if not rows:
-        _set_points(widget, [])
-        widget._set_status("No voxels matched the current bindings or filter.")
-        return
+        report_progress(100)
+        return {"error": "No voxels matched the current bindings or filter."}
 
     if len(rows) > max_points:
         step = max(1, len(rows) // max_points)
         rows = rows[::step][:max_points]
+    report_progress(95)
+    xs = [row[0] for row in rows]
+    ys = [row[1] for row in rows]
+    zs = [row[2] for row in rows]
+    report_progress(100)
+    return {
+        "rows": rows,
+        "x_range": _axis_range(xs),
+        "y_range": _axis_range(ys),
+        "z_range": _axis_range(zs),
+    }
 
+
+def render_widget(widget: MRI3DViewer, props: dict, payload: dict, width: int, height: int) -> None:
+    widget.resize(max(width, 1), max(height, 1))
+    error = payload.get("error")
+    if error:
+        _set_points(widget, [])
+        widget._set_status(str(error))
+        return
+
+    rows = payload.get("rows", [])
+    if not rows:
+        _set_points(widget, [])
+        widget._set_status("No voxels matched the current bindings or filter.")
+        return
     items = [QScatterDataItem(QVector3D(x, y, z)) for x, y, z, _, _ in rows]
     _set_points(widget, items)
     widget._set_status(None)
     widget.series.setItemLabelFormat("@xLabel, @yLabel, @zLabel")
     widget.series.setItemSize(0.14)
+    widget.graph.axisX().setRange(*payload.get("x_range", (-0.5, 0.5)))
+    widget.graph.axisY().setRange(*payload.get("y_range", (-0.5, 0.5)))
+    widget.graph.axisZ().setRange(*payload.get("z_range", (-0.5, 0.5)))
 
-    xs = [row[0] for row in rows]
-    ys = [row[1] for row in rows]
-    zs = [row[2] for row in rows]
-    widget.graph.axisX().setRange(*_axis_range(xs))
-    widget.graph.axisY().setRange(*_axis_range(ys))
-    widget.graph.axisZ().setRange(*_axis_range(zs))
+
 
 
 def _set_points(widget: MRI3DViewer, items: list[QScatterDataItem]) -> None:

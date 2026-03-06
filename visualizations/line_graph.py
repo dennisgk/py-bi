@@ -2,8 +2,52 @@ from __future__ import annotations
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+
+
+class HoverOverlay(QWidget):
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._point: QPointF | None = None
+        self._text = ""
+        self.hide()
+
+    def set_hover(self, point: QPointF | None, text: str = "") -> None:
+        self._point = point
+        self._text = text
+        if point is None:
+            self.hide()
+        else:
+            self.show()
+            self.raise_()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if self._point is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#0F172A"), 1))
+        painter.setBrush(QColor("#F8FAFC"))
+        painter.drawEllipse(self._point, 5, 5)
+
+        if self._text:
+            metrics = painter.fontMetrics()
+            lines = self._text.split("\n")
+            width = max(metrics.horizontalAdvance(line) for line in lines) + 14
+            height = (metrics.height() * len(lines)) + 12
+            x = min(max(8.0, self._point.x() + 10), max(8.0, self.width() - width - 8))
+            y = min(max(8.0, self._point.y() + 10), max(8.0, self.height() - height - 8))
+            rect = QRectF(x, y, width, height)
+            painter.setPen(QPen(QColor("#334155"), 1))
+            painter.setBrush(QColor("#0F172A"))
+            painter.drawRoundedRect(rect, 6, 6)
+            painter.setPen(QPen(QColor("#E2E8F0"), 1))
+            painter.drawText(rect.adjusted(7, 6, -7, -6), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, self._text)
 
 
 class LineGraphCanvas(FigureCanvasQTAgg):
@@ -14,18 +58,7 @@ class LineGraphCanvas(FigureCanvasQTAgg):
         self.figure.set_layout_engine(None)
         self.axes = self.figure.add_axes([0.06, 0.10, 0.92, 0.86])
         self._series_points: list[dict] = []
-        self._hover_marker = self.axes.scatter([], [], s=42, color="#F8FAFC", edgecolors="#0F172A", linewidths=1.0, zorder=6)
-        self._hover_marker.set_visible(False)
-        self._hover_text = self.axes.annotate(
-            "",
-            xy=(0, 0),
-            xytext=(10, 10),
-            textcoords="offset points",
-            bbox={"boxstyle": "round,pad=0.25", "fc": "#0F172A", "ec": "#334155", "alpha": 0.95},
-            color="#E2E8F0",
-            fontsize=8,
-        )
-        self._hover_text.set_visible(False)
+        self._hover_overlay = HoverOverlay(self)
         self.mpl_connect("motion_notify_event", self._on_motion)
         self._begin_canvas_pan = None
         self._wheel_canvas = None
@@ -33,6 +66,14 @@ class LineGraphCanvas(FigureCanvasQTAgg):
         self._end_canvas_pan = None
         self._native_gesture = None
         self._global_to_viewport = None
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._hover_overlay.setGeometry(self.rect())
+
+    def leaveEvent(self, event) -> None:
+        self._hover_overlay.set_hover(None)
+        super().leaveEvent(event)
 
     def wheelEvent(self, event):
         if self._wheel_canvas is not None:
@@ -101,28 +142,14 @@ class LineGraphCanvas(FigureCanvasQTAgg):
         self.axes.tick_params(colors="#CBD5E1", labelsize=8)
         self.axes.grid(color="#334155", alpha=0.45)
         self._series_points = []
-        self._hover_marker = self.axes.scatter([], [], s=42, color="#F8FAFC", edgecolors="#0F172A", linewidths=1.0, zorder=6)
-        self._hover_marker.set_visible(False)
-        self._hover_text = self.axes.annotate(
-            "",
-            xy=(0, 0),
-            xytext=(10, 10),
-            textcoords="offset points",
-            bbox={"boxstyle": "round,pad=0.25", "fc": "#0F172A", "ec": "#334155", "alpha": 0.95},
-            color="#E2E8F0",
-            fontsize=8,
-        )
-        self._hover_text.set_visible(False)
+        self._hover_overlay.set_hover(None)
 
     def _clear_hover(self) -> None:
-        self._hover_marker.set_visible(False)
-        self._hover_text.set_visible(False)
+        self._hover_overlay.set_hover(None)
 
     def _on_motion(self, event) -> None:
         if event.inaxes != self.axes or not self._series_points:
-            if self._hover_marker.get_visible() or self._hover_text.get_visible():
-                self._clear_hover()
-                self.draw_idle()
+            self._clear_hover()
             return
 
         best: dict | None = None
@@ -143,17 +170,13 @@ class LineGraphCanvas(FigureCanvasQTAgg):
                     }
 
         if best is None or best_distance is None or best_distance > 196:
-            if self._hover_marker.get_visible() or self._hover_text.get_visible():
-                self._clear_hover()
-                self.draw_idle()
+            self._clear_hover()
             return
 
-        self._hover_marker.set_offsets([[best["x"], best["y"]]])
-        self._hover_marker.set_visible(True)
-        self._hover_text.xy = (best["x"], best["y"])
-        self._hover_text.set_text(f'{best["series"]}\nx={best["x"]}\ny={best["y"]}')
-        self._hover_text.set_visible(True)
-        self.draw_idle()
+        px, py = self.axes.transData.transform((best["x"], best["y"]))
+        qt_point = QPointF(float(px), float(self.height() - py))
+        text = f'{best["series"]}\nx={best["x"]}\ny={best["y"]}'
+        self._hover_overlay.set_hover(qt_point, text)
 
 
 class LineGraphWidget(QWidget):
@@ -222,62 +245,90 @@ def create_widget():
     return LineGraphWidget()
 
 
-def update_widget(widget: LineGraphWidget, props: dict, data: dict, width: int, height: int) -> None:
-    widget.resize(max(width, 1), max(height, 1))
-    canvas = widget.canvas
-    canvas.reset_axes()
-    axes = canvas.axes
-
+def compute_widget_data(props: dict, data: dict, report_progress) -> dict:
+    report_progress(60)
     x_values = data.get("x_binding") or []
     legend_values = data.get("legend_binding") or []
     y_series = data.get("y_bindings") or []
+    line_width = float(props.get("line_width", 1.75))
+
+    payload = {
+        "error": None,
+        "x_values": x_values,
+        "y_series": y_series,
+        "line_width": line_width,
+        "x_label": str(props.get("x_label", "")),
+        "y_label": str(props.get("y_label", "")),
+        "series": [],
+    }
 
     if not x_values or not y_series:
-        axes.text(0.02, 0.98, "Drag one X column and at least one Y column into the component settings.", color="#F8FAFC", va="top", ha="left", wrap=True, transform=axes.transAxes)
-        axes.set_xticks([])
-        axes.set_yticks([])
-        canvas._clear_hover()
-        canvas.draw_idle()
-        return
+        payload["error"] = "Drag one X column and at least one Y column into the component settings."
+        report_progress(100)
+        return payload
 
     for series in y_series:
         if len(series) != len(x_values):
-            axes.text(0.02, 0.98, "X and Y columns must have the same number of values.", color="#FCA5A5", va="top", ha="left", wrap=True, transform=axes.transAxes)
-            axes.set_xticks([])
-            axes.set_yticks([])
-            canvas._clear_hover()
-            canvas.draw_idle()
-            return
+            payload["error"] = "X and Y columns must have the same number of values."
+            report_progress(100)
+            return payload
     if legend_values and len(legend_values) != len(x_values):
-        axes.text(0.02, 0.98, "Legend column must have the same number of values as X.", color="#FCA5A5", va="top", ha="left", wrap=True, transform=axes.transAxes)
-        axes.set_xticks([])
-        axes.set_yticks([])
-        canvas._clear_hover()
-        canvas.draw_idle()
-        return
+        payload["error"] = "Legend column must have the same number of values as X."
+        report_progress(100)
+        return payload
 
-    line_width = float(props.get("line_width", 1.75))
     if legend_values:
         legend_order: list[object] = []
         for value in legend_values:
             if value not in legend_order:
                 legend_order.append(value)
+        total = max(len(y_series) * max(len(legend_order), 1), 1)
+        done = 0
         for series_index, series in enumerate(y_series):
             for legend_value in legend_order:
                 xs = [x for x, legend in zip(x_values, legend_values) if legend == legend_value]
                 ys = [y for y, legend in zip(series, legend_values) if legend == legend_value]
                 label = str(legend_value) if len(y_series) == 1 else f"{legend_value} / Y{series_index + 1}"
-                axes.plot(xs, ys, linewidth=line_width, label=label)
-                canvas._series_points.append({"label": label, "points": list(zip(xs, ys))})
+                payload["series"].append({"label": label, "xs": xs, "ys": ys})
+                done += 1
+                report_progress(60 + int((done / total) * 35))
     else:
         for index, series in enumerate(y_series):
             label = f"Y{index + 1}"
-            axes.plot(x_values, series, linewidth=line_width, label=label)
-            canvas._series_points.append({"label": label, "points": list(zip(x_values, series))})
+            payload["series"].append({"label": label, "xs": x_values, "ys": series})
+            report_progress(80 + int(((index + 1) / max(len(y_series), 1)) * 15))
+    report_progress(100)
+    return payload
 
-    if props.get("x_label"):
-        axes.set_xlabel(str(props["x_label"]), color="#E2E8F0")
-    if props.get("y_label"):
-        axes.set_ylabel(str(props["y_label"]), color="#E2E8F0")
+
+def render_widget(widget: LineGraphWidget, props: dict, payload: dict, width: int, height: int) -> None:
+    widget.resize(max(width, 1), max(height, 1))
+    canvas = widget.canvas
+    canvas.reset_axes()
+    axes = canvas.axes
+
+    error = payload.get("error")
+    if error:
+        color = "#F8FAFC" if "Drag one X" in error else "#FCA5A5"
+        axes.text(0.02, 0.98, error, color=color, va="top", ha="left", wrap=True, transform=axes.transAxes)
+        axes.set_xticks([])
+        axes.set_yticks([])
+        canvas._clear_hover()
+        canvas.draw_idle()
+        return
+
+    line_width = float(payload.get("line_width", 1.75))
+    for series in payload.get("series", []):
+        xs = series.get("xs", [])
+        ys = series.get("ys", [])
+        label = str(series.get("label", "Series"))
+        axes.plot(xs, ys, linewidth=line_width, label=label)
+        canvas._series_points.append({"label": label, "points": list(zip(xs, ys))})
+
+    if payload.get("x_label"):
+        axes.set_xlabel(str(payload["x_label"]), color="#E2E8F0")
+    if payload.get("y_label"):
+        axes.set_ylabel(str(payload["y_label"]), color="#E2E8F0")
     axes.legend(facecolor="#101826", edgecolor="#334155", labelcolor="#E2E8F0", fontsize=8)
     canvas.draw_idle()
+

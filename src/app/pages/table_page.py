@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..services.data_task_pool import DataTaskPool
 from ..services.hdf5_import_service import load_table_rows_chunk, materialize_table, table_columns
 from ..state.project_state import ProjectState
 from ..widgets.data_source_tree import DataSourceTree
@@ -176,14 +177,17 @@ class TableModel(QAbstractTableModel):
 class StreamTableModel(QAbstractTableModel):
     chunk_size = 512
 
-    def __init__(self, datasource, table_key: str):
+    def __init__(self, datasource, table_key: str, task_pool: DataTaskPool):
         super().__init__()
         self.datasource = datasource
         self.table_key = table_key
+        self.task_pool = task_pool
         self.columns = table_columns(datasource, table_key)
         self.rows: list[list[Any]] = []
-        self.total_rows = 0
-        self._load_more(0, self.chunk_size)
+        self.total_rows = 1
+        self._has_more = True
+        self._pending = False
+        self._load_more_async(0, self.chunk_size)
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.rows)
@@ -207,24 +211,37 @@ class StreamTableModel(QAbstractTableModel):
         return str(section + 1)
 
     def canFetchMore(self, parent=QModelIndex()) -> bool:
-        return not parent.isValid() and len(self.rows) < self.total_rows
+        return not parent.isValid() and self._has_more and not self._pending
 
     def fetchMore(self, parent=QModelIndex()) -> None:
-        if parent.isValid():
+        if parent.isValid() or self._pending:
             return
-        self._load_more(len(self.rows), self.chunk_size)
+        self._load_more_async(len(self.rows), self.chunk_size)
 
-    def _load_more(self, offset: int, limit: int) -> None:
-        columns, chunk, total_rows = load_table_rows_chunk(self.datasource, self.table_key, offset, limit)
-        self.columns = columns
-        self.total_rows = total_rows
-        if not chunk:
-            return
-        start = len(self.rows)
-        end = start + len(chunk) - 1
-        self.beginInsertRows(QModelIndex(), start, end)
-        self.rows.extend(chunk)
-        self.endInsertRows()
+    def _load_more_async(self, offset: int, limit: int) -> None:
+        self._pending = True
+
+        def _load():
+            return load_table_rows_chunk(self.datasource, self.table_key, offset, limit)
+
+        def _apply(result: object) -> None:
+            columns, chunk, total_rows = result
+            self.columns = columns
+            self.total_rows = total_rows
+            if chunk:
+                start = len(self.rows)
+                end = start + len(chunk) - 1
+                self.beginInsertRows(QModelIndex(), start, end)
+                self.rows.extend(chunk)
+                self.endInsertRows()
+            self._has_more = len(self.rows) < self.total_rows
+            self._pending = False
+
+        def _failed(_message: str) -> None:
+            self._pending = False
+            self._has_more = False
+
+        self.task_pool.submit(_load, _apply, _failed)
 
     def headerData(self, section: int, orientation: Qt.Orientation, role=Qt.ItemDataRole.DisplayRole):
         if role != Qt.ItemDataRole.DisplayRole:
@@ -290,8 +307,8 @@ class FilterableTableView(QWidget):
         self.table.resizeColumnsToContents()
         self.table.setSortingEnabled(True)
 
-    def set_streaming_table(self, datasource, table_key: str) -> None:
-        self._model = StreamTableModel(datasource, table_key)
+    def set_streaming_table(self, datasource, table_key: str, task_pool: DataTaskPool) -> None:
+        self._model = StreamTableModel(datasource, table_key, task_pool)
         self._proxy = MultiColumnFilterProxy()
         self._proxy.setSourceModel(self._model)
         self.table.setModel(self._proxy)
@@ -332,7 +349,9 @@ class TablePage(QWidget):
     def __init__(self, project_state: ProjectState):
         super().__init__()
         self.project_state = project_state
+        self.task_pool = DataTaskPool.instance()
         self._current_selection: dict[str, Any] = {}
+        self._table_request_revision = 0
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -345,12 +364,18 @@ class TablePage(QWidget):
         self.main_stack = QStackedWidget()
         self.empty_view = QLabel("No data source selected.")
         self.empty_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.loading_view = QLabel("Loading table...")
+        self.loading_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.error_view = QLabel("")
+        self.error_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.code_view = CodeEditorPane(project_state)
         self.folder_view = FolderView()
         self.table_view = FilterableTableView()
 
         self.main_stack.addWidget(self.empty_view)
+        self.main_stack.addWidget(self.loading_view)
+        self.main_stack.addWidget(self.error_view)
         self.main_stack.addWidget(self.code_view)
         self.main_stack.addWidget(self.folder_view)
         self.main_stack.addWidget(self.table_view)
@@ -377,6 +402,7 @@ class TablePage(QWidget):
 
     def _handle_tree_selection(self, payload: dict[str, Any]) -> None:
         self._current_selection = payload
+        self._table_request_revision += 1
         selection_type = payload.get("type")
         datasource = self._datasource_by_id(payload.get("datasource_id"))
         if datasource is None:
@@ -396,12 +422,34 @@ class TablePage(QWidget):
             return
 
         if selection_type == "table":
+            request_revision = self._table_request_revision
+            self.loading_view.setText("Loading table...")
+            self.main_stack.setCurrentWidget(self.loading_view)
             if datasource.import_mode == "stream":
-                self.table_view.set_streaming_table(datasource, payload["table_key"])
+                self.table_view.set_streaming_table(datasource, payload["table_key"], self.task_pool)
+                if request_revision != self._table_request_revision:
+                    return
+                self.main_stack.setCurrentWidget(self.table_view)
             else:
-                columns, rows = materialize_table(datasource, payload["table_key"])
-                self.table_view.set_table(columns, rows)
-            self.main_stack.setCurrentWidget(self.table_view)
+                table_key = payload["table_key"]
+
+                def _load_table():
+                    return materialize_table(datasource, table_key)
+
+                def _apply_table(result: object) -> None:
+                    if request_revision != self._table_request_revision:
+                        return
+                    columns, rows = result
+                    self.table_view.set_table(columns, rows)
+                    self.main_stack.setCurrentWidget(self.table_view)
+
+                def _handle_failed(message: str) -> None:
+                    if request_revision != self._table_request_revision:
+                        return
+                    self.error_view.setText(f"Failed to load table:\n{message}")
+                    self.main_stack.setCurrentWidget(self.error_view)
+
+                self.task_pool.submit(_load_table, _apply_table, _handle_failed)
             self.project_state.project.workspace.table_selection_path = payload.get("path", [])
             return
 

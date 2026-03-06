@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-import traceback
 from typing import Callable
 
-from PySide6.QtCore import QByteArray, QObject, Qt, QSize, QThread, Signal, Slot
+from PySide6.QtCore import QByteArray, Qt, QSize
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -32,62 +31,10 @@ from ..services.hdf5_import_service import (
     build_datasource,
     empty_import_code,
 )
+from ..services.data_task_pool import DataTaskPool
 from ..state.project_state import ProjectState
 from ..widgets.add_data_dialog import AddDataDialog
 from ..widgets.import_mode_dialog import ImportModeDialog
-
-
-class TaskWorker(QObject):
-    completed = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, fn: Callable[[], object]):
-        super().__init__()
-        self.fn = fn
-
-    def run(self) -> None:
-        try:
-            self.completed.emit(self.fn())
-        except Exception as exc:  # pragma: no cover - UI error path
-            detail = str(exc).strip() or exc.__class__.__name__
-            self.failed.emit(f"{detail}\n\n{traceback.format_exc()}")
-
-
-class TaskBridge(QObject):
-    def __init__(
-        self,
-        owner: "MainWindow",
-        title: str,
-        progress: QProgressDialog,
-        thread: QThread,
-        worker: TaskWorker,
-        on_success: Callable[[object], None],
-    ):
-        super().__init__(owner)
-        self.owner = owner
-        self.title = title
-        self.progress = progress
-        self.thread = thread
-        self.worker = worker
-        self.on_success = on_success
-
-    @Slot(object)
-    def handle_completed(self, result: object) -> None:
-        self.progress.close()
-        self.thread.quit()
-        self.on_success(result)
-
-    @Slot(str)
-    def handle_failed(self, message: str) -> None:
-        self.progress.close()
-        self.thread.quit()
-        QMessageBox.critical(self.owner, self.title, message)
-
-    @Slot()
-    def cleanup(self) -> None:
-        self.worker.deleteLater()
-        self.thread.deleteLater()
-        self.owner._task_bridges = [bridge for bridge in self.owner._task_bridges if bridge is not self]
 
 
 class NavButton(QPushButton):
@@ -134,7 +81,8 @@ class MainWindow(QMainWindow):
 
         self.plugins_dir = Path(__file__).resolve().parents[3] / "visualizations"
         self.project_state = ProjectState()
-        self._task_bridges: list[TaskBridge] = []
+        self._task_pool = DataTaskPool.instance()
+        self._busy_dialogs: list[QProgressDialog] = []
 
         self._file_button = NavButton("File")
         self._home_button = NavButton("Home")
@@ -465,18 +413,21 @@ class MainWindow(QMainWindow):
         progress.setWindowModality(Qt.WindowModality.ApplicationModal)
         progress.setCancelButton(None)
         progress.show()
+        self._busy_dialogs.append(progress)
 
-        thread = QThread(self)
-        worker = TaskWorker(fn)
-        worker.moveToThread(thread)
-        bridge = TaskBridge(self, title, progress, thread, worker, on_success)
-        self._task_bridges.append(bridge)
+        def _finish_dialog() -> None:
+            progress.close()
+            self._busy_dialogs = [dialog for dialog in self._busy_dialogs if dialog is not progress]
 
-        worker.completed.connect(bridge.handle_completed)
-        worker.failed.connect(bridge.handle_failed)
-        thread.finished.connect(bridge.cleanup)
-        thread.started.connect(worker.run)
-        thread.start()
+        def _handle_success(result: object) -> None:
+            _finish_dialog()
+            on_success(result)
+
+        def _handle_failed(message: str) -> None:
+            _finish_dialog()
+            QMessageBox.critical(self, title, message)
+
+        self._task_pool.submit(fn, _handle_success, _handle_failed)
 
     def _apply_styles(self) -> None:
         self.setStyleSheet(

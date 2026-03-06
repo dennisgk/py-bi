@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
+import threading
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QRunnable, QThreadPool, Qt, Signal
 from PySide6.QtGui import QColor, QCursor, QDragEnterEvent, QDropEvent, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..services.data_binding_service import resolve_column_values
+from ..services.hdf5_import_service import materialize_table
 from ..state.models import CanvasPageState, VisualizationPlacement
 from ..state.project_state import ProjectState
 from .plugin_loader import load_plugin_module
@@ -44,6 +47,106 @@ class InteractionForwarder(QObject):
                 event.accept()
                 return True
         return super().eventFilter(watched, event)
+
+
+class _TaskSignals(QObject):
+    finished = Signal(int, object)
+    failed = Signal(int, str)
+    progress = Signal(int, int)
+
+
+class _CancelToken:
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+
+class _ComputeTask(QRunnable):
+    def __init__(self, task_id: int, project_state: ProjectState, props: dict, bindings: dict, compute_fn, cancel_token: _CancelToken):
+        super().__init__()
+        self.task_id = task_id
+        self.project_state = project_state
+        self.props = props
+        self.bindings = bindings
+        self.compute_fn = compute_fn
+        self.cancel_token = cancel_token
+        self.signals = _TaskSignals()
+
+    def run(self) -> None:
+        try:
+            if self.cancel_token.is_cancelled():
+                return
+            self.signals.progress.emit(self.task_id, 5)
+            datasource_lookup = {source.datasource_id: source for source in self.project_state.project.datasources}
+            table_cache: dict[tuple[str, str], tuple[dict[str, int], list[list[object]]]] = {}
+
+            def resolve_binding(binding: dict | None) -> list[object]:
+                if self.cancel_token.is_cancelled():
+                    return []
+                if not binding:
+                    return []
+                datasource_id = binding.get("datasource_id")
+                table_key = binding.get("table_key")
+                column_name = binding.get("column")
+                if not datasource_id or not table_key or not column_name:
+                    return []
+                datasource = datasource_lookup.get(datasource_id)
+                if datasource is None:
+                    return []
+                cache_key = (datasource_id, table_key)
+                if cache_key not in table_cache:
+                    columns, rows = materialize_table(datasource, table_key)
+                    table_cache[cache_key] = ({name: index for index, name in enumerate(columns)}, rows)
+                column_map, rows = table_cache[cache_key]
+                column_index = column_map.get(str(column_name))
+                if column_index is None:
+                    return []
+                return [row[column_index] for row in rows]
+
+            data_context: dict[str, object] = {}
+            total = max(len(self.bindings), 1)
+            for index, (key, value) in enumerate(self.bindings.items(), start=1):
+                if self.cancel_token.is_cancelled():
+                    return
+                if key.endswith("_binding"):
+                    binding = value if isinstance(value, dict) else None
+                    data_context[key] = resolve_binding(binding)
+                elif key.endswith("_bindings"):
+                    entries = value if isinstance(value, list) else []
+                    data_context[key] = [
+                        resolve_binding(entry if isinstance(entry, dict) else None)
+                        for entry in entries
+                    ]
+                progress = 5 + int((index / total) * 50)
+                self.signals.progress.emit(self.task_id, progress)
+
+            if callable(self.compute_fn):
+                def report_progress(value: int) -> None:
+                    value = max(0, min(100, int(value)))
+                    self.signals.progress.emit(self.task_id, value)
+
+                def is_cancelled() -> bool:
+                    return self.cancel_token.is_cancelled()
+
+                try:
+                    payload = self.compute_fn(dict(self.props), data_context, report_progress, is_cancelled)
+                except TypeError:
+                    payload = self.compute_fn(dict(self.props), data_context, report_progress)
+                if inspect.isawaitable(payload):
+                    payload = asyncio.run(payload)
+            else:
+                payload = data_context
+            if self.cancel_token.is_cancelled():
+                return
+            self.signals.progress.emit(self.task_id, 100)
+            self.signals.finished.emit(self.task_id, payload)
+        except Exception as exc:
+            self.signals.failed.emit(self.task_id, str(exc))
 
 
 class VisualizationItem(QGraphicsObject):
@@ -79,9 +182,21 @@ class VisualizationItem(QGraphicsObject):
         self._move_handle = 16
         self._handle_margin = 10
         self._resizing = False
+        self._resize_dirty = False
         self._dragging = False
         self._drag_offset = QPointF()
         self._plugin_widget: QWidget | None = None
+        self._thread_pool = QThreadPool.globalInstance()
+        self._task_revision = 0
+        self._active_task_revision = 0
+        self._request_revision = 0
+        self._running_request_revision = 0
+        self._task_running = False
+        self._refresh_queued = False
+        self._loading = False
+        self._loading_progress = 0
+        self._active_task = None
+        self._active_cancel_token: _CancelToken | None = None
         self._event_forwarder = InteractionForwarder(self)
         self._proxy = QGraphicsProxyWidget(self)
         self._proxy.setZValue(-1)
@@ -145,6 +260,7 @@ class VisualizationItem(QGraphicsObject):
             return
         if self._in_resize_zone(event.pos()):
             self._resizing = True
+            self._resize_dirty = False
             self.setSelected(True)
             event.accept()
             return
@@ -163,7 +279,8 @@ class VisualizationItem(QGraphicsObject):
                 self.prepareGeometryChange()
                 self.cols = cols
                 self.rows = rows
-                self._update_plugin_widget()
+                self._sync_widget_geometry_only()
+                self._resize_dirty = True
                 self.changed.emit(self)
             event.accept()
             return
@@ -176,6 +293,8 @@ class VisualizationItem(QGraphicsObject):
             return
         if self._resizing:
             self._resizing = False
+            if self._resize_dirty:
+                self._update_plugin_widget()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -253,15 +372,25 @@ class VisualizationItem(QGraphicsObject):
         return payload
 
     def _update_plugin_widget(self) -> None:
+        self._request_revision += 1
+        request_revision = self._request_revision
+        if self._task_running:
+            self._refresh_queued = False
+            if self._active_cancel_token is not None:
+                self._active_cancel_token.cancel()
+
         module = load_plugin_module(Path(self.plugin_path))
         if module is None:
             self._set_widget(self._build_error_widget("Visualization plugin could not be loaded."))
             return
 
         create_widget = getattr(module, "create_widget", None)
-        update_widget = getattr(module, "update_widget", None)
-        if not callable(create_widget) or not callable(update_widget):
-            self._set_widget(self._build_error_widget("Visualization plugin is missing create_widget()/update_widget()."))
+        render_widget = getattr(module, "render_widget", None)
+        if not callable(create_widget):
+            self._set_widget(self._build_error_widget("Visualization plugin is missing create_widget()."))
+            return
+        if not callable(render_widget):
+            self._set_widget(self._build_error_widget("Visualization plugin is missing render_widget()."))
             return
 
         if self._plugin_widget is None or self._plugin_widget.property("plugin_path") != self.plugin_path:
@@ -273,13 +402,8 @@ class VisualizationItem(QGraphicsObject):
                 self._set_widget(self._build_error_widget(str(exc)))
                 return
 
-        data_context = {
-            key: resolve_column_values(self.project_state, value) if key.endswith("_binding") else [resolve_column_values(self.project_state, entry) for entry in value]
-            for key, value in self._binding_payload().items()
-        }
         content_rect = self._content_rect()
         view = self._view()
-        device_ratio = view.devicePixelRatioF() if view is not None else 1.0
         if view is not None:
             top_left = view.mapFromScene(self.mapToScene(content_rect.topLeft()))
             bottom_right = view.mapFromScene(self.mapToScene(content_rect.bottomRight()))
@@ -291,19 +415,41 @@ class VisualizationItem(QGraphicsObject):
             scaled_height = max(int(content_rect.height()), 1)
         if self._plugin_widget is not None:
             self._plugin_widget.resize(scaled_width, scaled_height)
-        try:
-            update_widget(
-                self._plugin_widget,
-                dict(self.props),
-                data_context,
-                max(scaled_width, 1),
-                max(scaled_height, 1),
-            )
-        except Exception as exc:
-            self._set_widget(self._build_error_widget(str(exc)))
-            return
+
+        compute_fn = getattr(module, "compute_widget_data", None)
+        render_fn = render_widget
+
+        self._task_revision += 1
+        task_id = self._task_revision
+        self._active_task_revision = task_id
+        self._running_request_revision = request_revision
+        self._task_running = True
+        self._loading = True
+        self._loading_progress = 0
         if view is not None:
-            view.sync_overlay_widget(self)
+            view.set_item_loading_state(self.component_id, True, 0)
+        self.update()
+
+        task = _ComputeTask(
+            task_id=task_id,
+            project_state=self.project_state,
+            props={
+                **dict(self.props),
+                "_pybi_render_width": scaled_width,
+                "_pybi_render_height": scaled_height,
+            },
+            bindings=self._binding_payload(),
+            compute_fn=compute_fn if callable(compute_fn) else None,
+            cancel_token=_CancelToken(),
+        )
+        self._active_cancel_token = task.cancel_token
+        task.signals.progress.connect(self._on_task_progress)
+        task.signals.failed.connect(self._on_task_failed)
+        task.signals.finished.connect(
+            lambda done_id, payload, renderer=render_fn, width=scaled_width, height=scaled_height: self._on_task_finished(done_id, payload, renderer, width, height)
+        )
+        self._active_task = task
+        self._thread_pool.start(task)
 
     def _set_widget(self, widget: QWidget) -> None:
         self._plugin_widget = widget
@@ -328,13 +474,128 @@ class VisualizationItem(QGraphicsObject):
             widget.show()
         self.update()
 
+    def _on_task_progress(self, task_id: int, progress: int) -> None:
+        if task_id != self._active_task_revision:
+            return
+        self._loading_progress = max(0, min(100, int(progress)))
+        try:
+            view = self._view()
+            if view is not None:
+                view.set_item_loading_state(self.component_id, True, self._loading_progress)
+            self.update()
+        except RuntimeError:
+            return
+
+    def _on_task_failed(self, task_id: int, message: str) -> None:
+        if task_id != self._active_task_revision:
+            return
+        if self._running_request_revision != self._request_revision:
+            self._task_running = False
+            self._active_task = None
+            self._active_cancel_token = None
+            self._loading = True
+            self._loading_progress = 0
+            self._refresh_queued = False
+            try:
+                self._update_plugin_widget()
+            except RuntimeError:
+                return
+            return
+        self._task_running = False
+        self._loading = False
+        self._loading_progress = 0
+        self._active_task = None
+        self._active_cancel_token = None
+        try:
+            view = self._view()
+            if view is not None:
+                view.set_item_loading_state(self.component_id, False, 0)
+            self._set_widget(self._build_error_widget(message))
+        except RuntimeError:
+            return
+        if self._refresh_queued:
+            self._refresh_queued = False
+            try:
+                self._update_plugin_widget()
+            except RuntimeError:
+                return
+
+    def _on_task_finished(self, task_id: int, payload, render_fn, width: int, height: int) -> None:
+        if task_id != self._active_task_revision:
+            return
+        if self._running_request_revision != self._request_revision or self._refresh_queued:
+            self._task_running = False
+            self._active_task = None
+            self._active_cancel_token = None
+            self._loading = True
+            self._loading_progress = 0
+            self._refresh_queued = False
+            try:
+                self._update_plugin_widget()
+            except RuntimeError:
+                return
+            return
+        self._task_running = False
+        self._loading = False
+        self._loading_progress = 0
+        self._active_task = None
+        self._active_cancel_token = None
+        try:
+            view = self._view()
+            if view is not None:
+                view.set_item_loading_state(self.component_id, False, 0)
+        except RuntimeError:
+            return
+        if self._plugin_widget is None:
+            return
+        try:
+            render_fn(
+                self._plugin_widget,
+                dict(self.props),
+                payload,
+                max(width, 1),
+                max(height, 1),
+            )
+        except Exception as exc:
+            try:
+                self._set_widget(self._build_error_widget(str(exc)))
+            except RuntimeError:
+                return
+            return
+        try:
+            view = self._view()
+            if view is not None:
+                view.sync_overlay_widget(self)
+            self.update()
+        except RuntimeError:
+            return
+        if self._refresh_queued:
+            self._refresh_queued = False
+            try:
+                self._update_plugin_widget()
+            except RuntimeError:
+                return
+
     def _install_event_forwarding(self, widget: QWidget) -> None:
         widget.installEventFilter(self._event_forwarder)
         for child in widget.findChildren(QWidget):
             child.installEventFilter(self._event_forwarder)
 
+    def _sync_widget_geometry_only(self) -> None:
+        if self._plugin_widget is None:
+            return
+        view = self._view()
+        if view is None:
+            self._plugin_widget.resize(max(int(self._content_rect().width()), 1), max(int(self._content_rect().height()), 1))
+            return
+        view.sync_overlay_widget(self)
+
     def _view(self):
-        return self.scene().views()[0] if self.scene() is not None and self.scene().views() else None
+        try:
+            scene = self.scene()
+            return scene.views()[0] if scene is not None and scene.views() else None
+        except RuntimeError:
+            return None
 
     def _content_rect(self) -> QRectF:
         return self._frame_rect().adjusted(2, 2, -2, -2)
@@ -373,10 +634,13 @@ class CanvasView(QGraphicsView):
         self._zoom = 100.0
         self._panning = False
         self._pan_start = QPoint()
+        self._pan_global_start = QPoint()
+        self._pan_uses_global = False
         self._pan_origin_h = 0
         self._pan_origin_v = 0
         self.cell_size = 24
         self._overlay_widgets: dict[str, QWidget] = {}
+        self._overlay_loading_widgets: dict[str, QLabel] = {}
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
         self.setScene(CanvasScene())
@@ -484,7 +748,7 @@ class CanvasView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
-        if self._panning:
+        if self._panning and not self._pan_uses_global:
             new_pos = event.position().toPoint()
             delta = new_pos - self._pan_start
             self.horizontalScrollBar().setValue(self._pan_origin_h - delta.x())
@@ -522,13 +786,19 @@ class CanvasView(QGraphicsView):
 
     def begin_external_pan(self, viewport_pos: QPoint) -> None:
         self._panning = True
+        self._pan_uses_global = False
         self._pan_start = QPoint(viewport_pos)
         self._pan_origin_h = self.horizontalScrollBar().value()
         self._pan_origin_v = self.verticalScrollBar().value()
         self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def begin_external_pan_global(self, global_pos: QPoint) -> None:
-        self.begin_external_pan(self.viewport().mapFromGlobal(global_pos))
+        self._panning = True
+        self._pan_uses_global = True
+        self._pan_global_start = QPoint(global_pos)
+        self._pan_origin_h = self.horizontalScrollBar().value()
+        self._pan_origin_v = self.verticalScrollBar().value()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def update_external_pan(self, viewport_pos: QPoint) -> None:
         if not self._panning:
@@ -539,13 +809,19 @@ class CanvasView(QGraphicsView):
         self.sync_overlay_widgets()
 
     def update_external_pan_global(self, global_pos: QPoint) -> None:
-        self.update_external_pan(self.viewport().mapFromGlobal(global_pos))
+        if not self._panning:
+            return
+        delta = global_pos - self._pan_global_start
+        self.horizontalScrollBar().setValue(self._pan_origin_h - delta.x())
+        self.verticalScrollBar().setValue(self._pan_origin_v - delta.y())
+        self.sync_overlay_widgets()
 
     def global_to_viewport(self, global_pos: QPoint) -> QPoint:
         return self.viewport().mapFromGlobal(global_pos)
 
     def end_external_pan(self) -> None:
         self._panning = False
+        self._pan_uses_global = False
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def handle_external_wheel_global(self, global_pos: QPoint, pixel_delta, angle_delta, modifiers) -> None:
@@ -683,6 +959,21 @@ class CanvasView(QGraphicsView):
         widget.setParent(self.viewport())
         widget.show()
         self._overlay_widgets[item.component_id] = widget
+        loading = self._overlay_loading_widgets.get(item.component_id)
+        if loading is None:
+            loading = QLabel(self.viewport())
+            loading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            loading.setWordWrap(True)
+            loading.setStyleSheet(
+                "background: rgba(8, 17, 31, 185);"
+                "color: #D7DEE8;"
+                "font-size: 11px;"
+                "font-weight: 600;"
+                "border-radius: 6px;"
+                "padding: 6px;"
+            )
+            loading.hide()
+            self._overlay_loading_widgets[item.component_id] = loading
         self.sync_overlay_widget(item)
 
     def sync_overlay_widget(self, item: VisualizationItem) -> None:
@@ -691,16 +982,33 @@ class CanvasView(QGraphicsView):
         if self.scene() is None or self.viewport() is None:
             return
         widget = self._overlay_widgets[item.component_id]
-        if widget is None or widget.parent() is None:
+        try:
+            dead_widget = widget is None or widget.parent() is None
+        except RuntimeError:
+            dead_widget = True
+        if dead_widget:
             self._overlay_widgets.pop(item.component_id, None)
             return
-        bounds = item._content_rect()
-        top_left = self.mapFromScene(item.mapToScene(bounds.topLeft()))
-        bottom_right = self.mapFromScene(item.mapToScene(bounds.bottomRight()))
-        rect = QRectF(QPointF(top_left), QPointF(bottom_right)).normalized().toRect()
-        widget.setGeometry(rect)
-        widget.setVisible(self.viewport().rect().intersects(rect))
-        widget.raise_()
+        try:
+            bounds = item._content_rect()
+            top_left = self.mapFromScene(item.mapToScene(bounds.topLeft()))
+            bottom_right = self.mapFromScene(item.mapToScene(bounds.bottomRight()))
+            rect = QRectF(QPointF(top_left), QPointF(bottom_right)).normalized().toRect()
+            widget.setGeometry(rect)
+            widget.setVisible(self.viewport().rect().intersects(rect))
+            widget.raise_()
+        except RuntimeError:
+            self._overlay_widgets.pop(item.component_id, None)
+            self._overlay_loading_widgets.pop(item.component_id, None)
+            return
+        loading = self._overlay_loading_widgets.get(item.component_id)
+        if loading is not None:
+            try:
+                loading.setGeometry(rect)
+                if loading.isVisible():
+                    loading.raise_()
+            except RuntimeError:
+                self._overlay_loading_widgets.pop(item.component_id, None)
 
     def sync_overlay_widgets(self) -> None:
         if self.scene() is None or self.viewport() is None:
@@ -712,3 +1020,21 @@ class CanvasView(QGraphicsView):
         for widget in self._overlay_widgets.values():
             widget.deleteLater()
         self._overlay_widgets.clear()
+        for widget in self._overlay_loading_widgets.values():
+            widget.deleteLater()
+        self._overlay_loading_widgets.clear()
+
+    def set_item_loading_state(self, component_id: str, active: bool, progress: int = 0) -> None:
+        loading = self._overlay_loading_widgets.get(component_id)
+        if loading is None:
+            return
+        try:
+            if not active:
+                loading.hide()
+                return
+            progress = max(0, min(100, int(progress)))
+            loading.setText(f"Loading {progress}%")
+            loading.show()
+            loading.raise_()
+        except RuntimeError:
+            self._overlay_loading_widgets.pop(component_id, None)
